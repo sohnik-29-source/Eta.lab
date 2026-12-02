@@ -3,12 +3,19 @@ import streamlit as st
 from pypdf import PdfReader
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
+from supabase import create_client
+from datetime import datetime
+from io import BytesIO
+from collections import Counter
 import requests
 import re
 import random
-from collections import Counter
+import uuid
 
-# -------------------- Page Configuration --------------------
+
+# =========================================================
+# PAGE CONFIGURATION
+# =========================================================
 
 st.set_page_config(
     page_title="AI PDF Study Assistant",
@@ -16,17 +23,23 @@ st.set_page_config(
     layout="wide"
 )
 
-# -------------------- Styling --------------------
+
+# =========================================================
+# STYLING
+# =========================================================
 
 st.markdown("""
 <style>
+
 .main {
     background: #f7f9fc;
 }
+
 .block-container {
     padding-top: 1.6rem;
     max-width: 1180px;
 }
+
 .hero {
     background: linear-gradient(120deg,#173b67,#2867a5);
     color: white;
@@ -34,36 +47,144 @@ st.markdown("""
     border-radius: 18px;
     margin-bottom: 20px;
 }
+
 .hero h1 {
     color: white;
     margin: 0;
     font-size: 2.1rem;
 }
+
 .hero p {
     color: #e8f1fb;
     margin: 8px 0 0 0;
 }
+
 [data-testid="stMetric"] {
     background: white;
     border: 1px solid #e6ebf2;
     padding: 14px;
     border-radius: 12px;
 }
+
 .answer {
     background: white;
     border: 1px solid #e6ebf2;
     padding: 16px;
     border-radius: 12px;
 }
+
 .small-muted {
     color: #64748b;
     font-size: 0.9rem;
 }
+
 </style>
 """, unsafe_allow_html=True)
 
 
-# -------------------- PDF Text Extraction --------------------
+# =========================================================
+# SUPABASE CONNECTION
+# =========================================================
+
+@st.cache_resource
+def get_supabase():
+
+    try:
+
+        url = st.secrets["SUPABASE_URL"]
+        key = st.secrets["SUPABASE_KEY"]
+
+        return create_client(url, key)
+
+    except Exception:
+        return None
+
+
+supabase = get_supabase()
+
+SUPABASE_CONNECTED = supabase is not None
+
+
+# =========================================================
+# SUPABASE DATABASE FUNCTIONS
+# =========================================================
+
+def save_pdf_to_supabase(uploaded_file):
+
+    file_id = str(uuid.uuid4())
+
+    safe_name = re.sub(
+        r"[^A-Za-z0-9._-]",
+        "_",
+        uploaded_file.name
+    )
+
+    storage_path = f"{file_id}_{safe_name}"
+
+    file_bytes = uploaded_file.getvalue()
+
+    supabase.storage.from_("pdf-documents").upload(
+        storage_path,
+        file_bytes,
+        file_options={
+            "content-type": "application/pdf",
+            "upsert": "false"
+        }
+    )
+
+    result = supabase.table("documents").insert({
+        "file_name": uploaded_file.name,
+        "storage_path": storage_path
+    }).execute()
+
+    return result.data[0]
+
+
+def get_saved_documents():
+
+    result = (
+        supabase.table("documents")
+        .select("*")
+        .order("uploaded_at", desc=True)
+        .execute()
+    )
+
+    return result.data or []
+
+
+def download_saved_pdf(storage_path):
+
+    result = supabase.storage.from_(
+        "pdf-documents"
+    ).download(storage_path)
+
+    return result
+
+
+def save_chat_to_supabase(document_id, question, answer):
+
+    supabase.table("chat_history").insert({
+        "document_id": document_id,
+        "question": question,
+        "answer": answer
+    }).execute()
+
+
+def get_saved_chat():
+
+    result = (
+        supabase.table("chat_history")
+        .select("*")
+        .order("created_at", desc=False)
+        .execute()
+    )
+
+    return result.data or []
+
+
+# =========================================================
+# PDF TEXT EXTRACTION
+# =========================================================
 
 def split_text(text, page, filename, chunk_size=850, overlap=120):
 
@@ -73,14 +194,17 @@ def split_text(text, page, filename, chunk_size=850, overlap=120):
         return []
 
     chunks = []
+
     start = 0
 
     while start < len(text):
 
         end = min(len(text), start + chunk_size)
+
         piece = text[start:end].strip()
 
         if piece:
+
             chunks.append({
                 "text": piece,
                 "page": page,
@@ -98,12 +222,14 @@ def split_text(text, page, filename, chunk_size=850, overlap=120):
 def extract_pdf(uploaded_file):
 
     reader = PdfReader(uploaded_file)
+
     pages = []
 
     for page_num, page in enumerate(reader.pages, start=1):
 
         try:
             text = page.extract_text() or ""
+
         except Exception:
             text = ""
 
@@ -112,9 +238,14 @@ def extract_pdf(uploaded_file):
     return pages
 
 
-# -------------------- Build Search Index --------------------
+# =========================================================
+# BUILD SEARCH INDEX
+# =========================================================
 
 def build_index(chunks):
+
+    if not chunks:
+        return None, None
 
     texts = [c["text"] for c in chunks]
 
@@ -125,18 +256,154 @@ def build_index(chunks):
         sublinear_tf=True
     )
 
-    matrix = vectorizer.fit_transform(texts)
+    try:
 
-    return vectorizer, matrix
+        matrix = vectorizer.fit_transform(texts)
+
+        return vectorizer, matrix
+
+    except ValueError:
+
+        return None, None
 
 
-# -------------------- Retrieve Relevant PDF Content --------------------
+def rebuild_index():
+
+    vectorizer, matrix = build_index(
+        st.session_state.chunks
+    )
+
+    st.session_state.vectorizer = vectorizer
+    st.session_state.matrix = matrix
+
+
+# =========================================================
+# RESTORE SAVED PDFS FROM SUPABASE
+# =========================================================
+
+def restore_saved_documents():
+
+    if not SUPABASE_CONNECTED:
+        return
+
+    if st.session_state.cloud_documents_loaded:
+        return
+
+    try:
+
+        documents = get_saved_documents()
+
+        for document in documents:
+
+            storage_path = document.get("storage_path")
+
+            if not storage_path:
+                continue
+
+            try:
+
+                pdf_bytes = download_saved_pdf(storage_path)
+
+                pages = extract_pdf(
+                    BytesIO(pdf_bytes)
+                )
+
+                file_chunks = []
+
+                for page_num, text in pages:
+
+                    file_chunks.extend(
+                        split_text(
+                            text,
+                            page_num,
+                            document["file_name"]
+                        )
+                    )
+
+                if file_chunks:
+
+                    st.session_state.chunks.extend(
+                        file_chunks
+                    )
+
+                    st.session_state.files.append(
+                        document["file_name"]
+                    )
+
+                    st.session_state.document_ids.append(
+                        document["id"]
+                    )
+
+            except Exception as e:
+
+                st.warning(
+                    f"Could not restore {document['file_name']}: {e}"
+                )
+
+        rebuild_index()
+
+        st.session_state.cloud_documents_loaded = True
+
+    except Exception as e:
+
+        st.error(
+            f"Could not retrieve saved documents: {e}"
+        )
+
+
+# =========================================================
+# RESTORE CHAT HISTORY
+# =========================================================
+
+def restore_chat_history():
+
+    if not SUPABASE_CONNECTED:
+        return
+
+    if st.session_state.chat_loaded:
+        return
+
+    try:
+
+        records = get_saved_chat()
+
+        restored_chat = []
+
+        for record in records:
+
+            restored_chat.append({
+                "role": "user",
+                "content": record["question"]
+            })
+
+            restored_chat.append({
+                "role": "assistant",
+                "content": record["answer"]
+            })
+
+        st.session_state.chat = restored_chat
+
+        st.session_state.chat_loaded = True
+
+    except Exception as e:
+
+        st.warning(
+            f"Could not restore chat history: {e}"
+        )
+
+
+# =========================================================
+# RETRIEVE RELEVANT PDF CONTENT
+# =========================================================
 
 def retrieve(question, top_k=6):
 
     chunks = st.session_state.chunks
 
-    if not chunks:
+    vectorizer = st.session_state.vectorizer
+    matrix = st.session_state.matrix
+
+    if not chunks or vectorizer is None or matrix is None:
         return []
 
     question = question.strip()
@@ -144,12 +411,12 @@ def retrieve(question, top_k=6):
     if not question:
         return []
 
-    vectorizer = st.session_state.vectorizer
-    matrix = st.session_state.matrix
-
     qvec = vectorizer.transform([question])
 
-    scores = cosine_similarity(qvec, matrix).flatten()
+    scores = cosine_similarity(
+        qvec,
+        matrix
+    ).flatten()
 
     order = scores.argsort()[::-1]
 
@@ -169,12 +436,18 @@ def retrieve(question, top_k=6):
     return results
 
 
-# -------------------- Ollama AI Answer --------------------
+# =========================================================
+# OLLAMA AI ANSWER
+# =========================================================
 
 def ollama_answer(question, matches, model, base_url):
 
     if not matches:
-        return "This information is not available in the uploaded documents."
+
+        return (
+            "This information is not available "
+            "in the uploaded documents."
+        )
 
     context = "\n\n".join(
         f"DOCUMENT: {m['file']}\n"
@@ -196,9 +469,9 @@ IMPORTANT RULES:
    "This information is not available in the uploaded documents."
 4. Explain concepts in simple student-friendly English.
 5. Use headings and bullet points when useful.
-6. Give complete explanations based on the available text.
+6. Give complete explanations based on available text.
 7. Include examples only if the document provides them.
-8. Keep the answer relevant to the student's question.
+8. Keep the answer relevant to the question.
 
 UPLOADED DOCUMENT CONTENT:
 
@@ -227,15 +500,24 @@ ANSWER:
 
     response.raise_for_status()
 
-    answer = response.json().get("response", "").strip()
+    answer = response.json().get(
+        "response",
+        ""
+    ).strip()
 
     if not answer:
-        return "The AI model returned an empty answer. Please try again."
+
+        return (
+            "The AI model returned an empty answer. "
+            "Please try again."
+        )
 
     return answer
 
 
-# -------------------- Non-AI Answer --------------------
+# =========================================================
+# NON-AI ANSWER
+# =========================================================
 
 def grounded_answer(question, matches):
 
@@ -257,13 +539,14 @@ def grounded_answer(question, matches):
 
     return (
         "AI generation is disabled. Here are the most relevant "
-        "passages retrieved from your uploaded PDF. Enable Ollama "
-        "in the sidebar for conversational answers.\n\n"
+        "passages retrieved from your uploaded PDF.\n\n"
         + "\n\n---\n\n".join(pieces)
     )
 
 
-# -------------------- Generate Document Summary --------------------
+# =========================================================
+# DOCUMENT SUMMARY
+# =========================================================
 
 def make_summary():
 
@@ -293,7 +576,10 @@ def make_summary():
 
     if not all_sentences:
 
-        return "No readable text was found in these PDFs. Scanned PDFs may need OCR."
+        return (
+            "No readable text was found. "
+            "Scanned PDFs may need OCR."
+        )
 
     corpus = [x[0] for x in all_sentences]
 
@@ -302,7 +588,13 @@ def make_summary():
         max_features=20000
     )
 
-    mat = vec.fit_transform(corpus)
+    try:
+
+        mat = vec.fit_transform(corpus)
+
+    except ValueError:
+
+        return "Not enough readable text to generate a summary."
 
     scores = mat.sum(axis=1).A1
 
@@ -322,7 +614,9 @@ def make_summary():
     )
 
 
-# -------------------- Practice Quiz Generator --------------------
+# =========================================================
+# PRACTICE QUIZ GENERATOR
+# =========================================================
 
 def generate_quiz():
 
@@ -332,15 +626,17 @@ def generate_quiz():
         return []
 
     stopwords = {
-        "about", "after", "again", "being", "between", "could",
-        "during", "every", "first", "found", "their", "there",
-        "these", "those", "which", "where", "while", "would",
-        "should", "other", "under", "using", "without", "because",
-        "through", "before", "following", "however", "therefore",
-        "another", "important", "example", "result", "also",
-        "from", "that", "this", "with", "were", "when", "what",
-        "than", "then", "they", "them", "such", "into", "more",
-        "some", "each", "only", "very", "many"
+        "about", "after", "again", "being", "between",
+        "could", "during", "every", "first", "found",
+        "their", "there", "these", "those", "which",
+        "where", "while", "would", "should", "other",
+        "under", "using", "without", "because", "through",
+        "before", "following", "however", "therefore",
+        "another", "important", "example", "result",
+        "also", "from", "that", "this", "with", "were",
+        "when", "what", "than", "then", "they", "them",
+        "such", "into", "more", "some", "each", "only",
+        "very", "many"
     }
 
     sentences = []
@@ -457,17 +753,22 @@ def generate_quiz():
     return quiz
 
 
-# -------------------- Session State --------------------
+# =========================================================
+# SESSION STATE
+# =========================================================
 
 defaults = {
     "chunks": [],
     "vectorizer": None,
     "matrix": None,
     "files": [],
+    "document_ids": [],
     "chat": [],
     "ollama_enabled": False,
     "quiz": [],
-    "summary": ""
+    "summary": "",
+    "cloud_documents_loaded": False,
+    "chat_loaded": False
 }
 
 for key, value in defaults.items():
@@ -476,26 +777,54 @@ for key, value in defaults.items():
         st.session_state[key] = value
 
 
-# -------------------- Header --------------------
+# =========================================================
+# RESTORE CLOUD DATA
+# =========================================================
+
+if SUPABASE_CONNECTED:
+
+    restore_saved_documents()
+
+    restore_chat_history()
+
+
+# =========================================================
+# HEADER
+# =========================================================
 
 st.markdown("""
 <div class="hero">
-    <h1>📚 AI PDF Study Assistant</h1>
-    <p>
-    Upload your study PDFs, ask questions, explore key points
-    and prepare for exams.
-    </p>
+
+<h1>📚 AI PDF Study Assistant</h1>
+
+<p>
+Upload your study PDFs, ask questions, explore key points
+and prepare for exams.
+</p>
+
 </div>
 """, unsafe_allow_html=True)
 
 
-# -------------------- Sidebar --------------------
+# =========================================================
+# SIDEBAR
+# =========================================================
 
 with st.sidebar:
 
     st.header("⚙️ Settings")
 
-    st.caption("Optional local AI mode")
+    if SUPABASE_CONNECTED:
+
+        st.success("Supabase Connected")
+
+    else:
+
+        st.warning("Supabase Not Connected")
+
+    st.divider()
+
+    st.caption("Optional Ollama AI mode")
 
     use_ollama = st.toggle(
         "Use Ollama for generated answers",
@@ -521,13 +850,17 @@ with st.sidebar:
     if st.session_state.files:
 
         for f in st.session_state.files:
+
             st.write("📄 " + f)
 
     else:
+
         st.caption("No PDFs uploaded yet.")
 
+    st.divider()
+
     if st.button(
-        "Clear documents and chat",
+        "Clear current session",
         use_container_width=True
     ):
 
@@ -535,21 +868,28 @@ with st.sidebar:
         st.session_state.vectorizer = None
         st.session_state.matrix = None
         st.session_state.files = []
+        st.session_state.document_ids = []
         st.session_state.chat = []
         st.session_state.quiz = []
         st.session_state.summary = ""
 
         st.rerun()
 
+    st.caption(
+        "Clearing this session does not delete cloud records."
+    )
+
     st.divider()
 
     st.caption(
-        "Privacy: files are processed in this app session. "
-        "Ollama sends retrieved text to your local Ollama server."
+        "PDF files and chat records are saved in Supabase "
+        "when cloud connection is enabled."
     )
 
 
-# -------------------- Upload PDFs --------------------
+# =========================================================
+# UPLOAD PDFS
+# =========================================================
 
 st.subheader("1. Upload your PDF documents")
 
@@ -559,6 +899,7 @@ uploads = st.file_uploader(
     accept_multiple_files=True
 )
 
+
 if st.button(
     "Process uploaded PDFs",
     type="primary",
@@ -566,8 +907,6 @@ if st.button(
 ):
 
     new_chunks = []
-    names = []
-    warnings = []
 
     progress = st.progress(0)
 
@@ -591,20 +930,49 @@ if st.button(
 
             if file_chunks:
 
+                if SUPABASE_CONNECTED:
+
+                    try:
+
+                        saved_document = save_pdf_to_supabase(file)
+
+                        st.session_state.document_ids.append(
+                            saved_document["id"]
+                        )
+
+                        st.session_state.files.append(
+                            file.name
+                        )
+
+                        st.success(
+                            f"{file.name} saved to Supabase!"
+                        )
+
+                    except Exception as e:
+
+                        st.error(
+                            f"Cloud saving failed for {file.name}: {e}"
+                        )
+
+                else:
+
+                    st.session_state.files.append(
+                        file.name
+                    )
+
                 new_chunks.extend(file_chunks)
-                names.append(file.name)
 
             else:
 
-                warnings.append(
-                    f"{file.name}: no selectable text found. "
+                st.warning(
+                    f"{file.name}: No selectable text found. "
                     "It may be a scanned PDF."
                 )
 
         except Exception as e:
 
-            warnings.append(
-                f"{file.name}: could not read PDF ({e})."
+            st.error(
+                f"Could not process {file.name}: {e}"
             )
 
         progress.progress(
@@ -613,27 +981,23 @@ if st.button(
 
     if new_chunks:
 
-        st.session_state.chunks = new_chunks
-        st.session_state.files = names
+        st.session_state.chunks.extend(new_chunks)
 
-        st.session_state.vectorizer, st.session_state.matrix = build_index(
-            new_chunks
-        )
+        rebuild_index()
 
-        st.session_state.chat = []
         st.session_state.quiz = []
         st.session_state.summary = ""
 
         st.success(
-            f"Processed {len(names)} PDF(s), "
-            f"{len(new_chunks)} text chunks."
+            f"Successfully processed {len(uploads)} selected PDF(s)."
         )
 
-    for warning in warnings:
-        st.warning(warning)
+    st.rerun()
 
 
-# -------------------- Document Statistics --------------------
+# =========================================================
+# DOCUMENT STATISTICS
+# =========================================================
 
 if st.session_state.chunks:
 
@@ -667,7 +1031,9 @@ else:
 st.divider()
 
 
-# -------------------- Main Tabs --------------------
+# =========================================================
+# MAIN TABS
+# =========================================================
 
 tab_chat, tab_summary, tab_quiz, tab_about = st.tabs([
     "💬 Ask your PDF",
@@ -677,15 +1043,16 @@ tab_chat, tab_summary, tab_quiz, tab_about = st.tabs([
 ])
 
 
-# -------------------- Ask Your PDF --------------------
+# =========================================================
+# ASK YOUR PDF
+# =========================================================
 
 with tab_chat:
 
     st.subheader("2. Ask questions about your documents")
 
     st.caption(
-        "Ask questions from your uploaded PDFs. "
-        "Answers are grounded in retrieved document content."
+        "Ask questions from your uploaded PDFs."
     )
 
     if st.session_state.ollama_enabled:
@@ -702,6 +1069,7 @@ with tab_chat:
     for item in st.session_state.chat:
 
         with st.chat_message(item["role"]):
+
             st.markdown(item["content"])
 
     question = st.chat_input(
@@ -724,6 +1092,7 @@ with tab_chat:
             })
 
             with st.chat_message("user"):
+
                 st.markdown(question)
 
             with st.chat_message("assistant"):
@@ -741,7 +1110,7 @@ with tab_chat:
 
                         answer = (
                             "I could not find relevant information "
-                            "for this question in your uploaded PDFs. "
+                            "in your uploaded PDFs. "
                             "Try using different keywords."
                         )
 
@@ -765,7 +1134,7 @@ with tab_chat:
 
                             st.error(
                                 "Cannot connect to Ollama. "
-                                "Check whether Ollama is running."
+                                "Check your Ollama server."
                             )
 
                         except requests.exceptions.Timeout:
@@ -776,8 +1145,7 @@ with tab_chat:
                             )
 
                             st.error(
-                                "Ollama took too long to respond. "
-                                "Try again."
+                                "Ollama took too long to respond."
                             )
 
                         except Exception as e:
@@ -822,8 +1190,32 @@ with tab_chat:
                 "content": answer
             })
 
+            if SUPABASE_CONNECTED:
 
-# -------------------- Summary --------------------
+                try:
+
+                    document_id = (
+                        st.session_state.document_ids[0]
+                        if st.session_state.document_ids
+                        else None
+                    )
+
+                    save_chat_to_supabase(
+                        document_id,
+                        question,
+                        answer
+                    )
+
+                except Exception as e:
+
+                    st.error(
+                        f"Could not save chat history: {e}"
+                    )
+
+
+# =========================================================
+# SUMMARY
+# =========================================================
 
 with tab_summary:
 
@@ -854,7 +1246,9 @@ with tab_summary:
         )
 
 
-# -------------------- Practice Quiz --------------------
+# =========================================================
+# PRACTICE QUIZ
+# =========================================================
 
 with tab_quiz:
 
@@ -928,7 +1322,7 @@ with tab_quiz:
             quiz_text += f"Answer: {q['answer']}\n"
 
             quiz_text += (
-                f"Source: {q['file']}, Page {q['page']}\n"
+                f"Source: {q['file']}, Page: {q['page']}\n"
             )
 
         st.download_button(
@@ -944,7 +1338,9 @@ with tab_quiz:
         )
 
 
-# -------------------- About --------------------
+# =========================================================
+# SAVED CHAT HISTORY
+# =========================================================
 
 with tab_about:
 
@@ -959,8 +1355,8 @@ with tab_about:
 2. Extract text from PDF pages.
 3. Divide text into smaller chunks.
 4. Convert chunks into TF-IDF vectors.
-5. Retrieve relevant passages for questions.
-6. Generate summaries and practice questions.
+5. Retrieve relevant passages.
+6. Generate answers, summaries and practice questions.
 
 ### Technology Used
 
@@ -970,20 +1366,84 @@ with tab_about:
 - Scikit-learn
 - TF-IDF
 - Cosine Similarity
-- Optional Ollama
+- Ollama
+- Supabase Database
+- Supabase Storage
+
+### Cloud Storage
+
+Uploaded PDF files and chat history are stored in Supabase.
+Previously saved documents and conversations can be restored
+when the app starts.
 
 ### Limitations
 
 - Scanned PDFs need OCR.
-- Without Ollama, answers show relevant document passages.
+- Ollama needs a reachable server.
+- Without Ollama, relevant passages are displayed.
 - Practice questions use rule-based text extraction.
-- Question quality depends on the PDF content.
-- Always verify important information against the original PDF.
 """)
+
+    st.divider()
+
+    st.subheader("☁️ Saved Chat History")
+
+    if SUPABASE_CONNECTED:
+
+        try:
+
+            saved_records = get_saved_chat()
+
+            if saved_records:
+
+                st.success(
+                    f"{len(saved_records)} saved conversations found."
+                )
+
+                for record in reversed(saved_records):
+
+                    with st.expander(
+                        record["question"][:100]
+                    ):
+
+                        st.markdown("**Question**")
+
+                        st.write(record["question"])
+
+                        st.markdown("**Answer**")
+
+                        st.write(record["answer"])
+
+                        st.caption(
+                            f"Saved: {record['created_at']}"
+                        )
+
+            else:
+
+                st.info("No saved conversations yet.")
+
+        except Exception as e:
+
+            st.error(
+                f"Could not load chat history: {e}"
+            )
+
+    else:
+
+        st.info(
+            "Connect Supabase to access saved chat history."
+        )
+
+
+# =========================================================
+# FOOTER
+# =========================================================
 
 st.markdown("---")
 
 st.markdown(
-    "<p class='small-muted'>AI PDF Study Assistant · Capstone prototype</p>",
+    "<p class='small-muted'>"
+    "AI PDF Study Assistant · Capstone Project"
+    "</p>",
     unsafe_allow_html=True
 )
